@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+        <meta name="color-scheme" content="dark" />
+        <meta name="theme-color" content="#05070d" />
+        <title>Zigbee network · 3D</title>
+        <link rel="stylesheet" href="style.css" />
+        <link
+            rel="icon"
+            href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='5' fill='%234fd1ff'/%3E%3Ccircle cx='16' cy='16' r='12' fill='none' stroke='%234fd1ff' stroke-opacity='.45'/%3E%3C/svg%3E"
+        />
+    </head>
+    <body>
+        <noscript>
+            <div class="noscript">This 3D network map needs JavaScript and WebGL to run.</div>
+        </noscript>
+        <div id="scene" aria-label="3D graph of the Zigbee network"></div>
+        <div id="labels" aria-hidden="true"></div>
+
+        <header class="hud panel brand-panel">
+            <div class="brand">
+                <span class="brand-mark" aria-hidden="true">
+                    <svg viewBox="0 0 32 32" width="26" height="26" fill="none">
+                        <circle cx="16" cy="16" r="4.2" fill="#4fd1ff" />
+                        <circle cx="16" cy="16" r="10.5" stroke="#4fd1ff" stroke-opacity=".45" />
+                        <circle cx="16" cy="16" r="15" stroke="#4fd1ff" stroke-opacity=".16" />
+                        <circle cx="26" cy="10" r="2" fill="#b58cff" />
+                        <circle cx="7" cy="21" r="1.7" fill="#ffcf5c" />
+                        <path d="M16 16 26 10M16 16 7 21" stroke="#9ffcff" stroke-opacity=".5" />
+                    </svg>
+                </span>
+                <div class="brand-text">
+                    <h1>Zigbee network <em>3D</em></h1>
+                    <p id="subtitle">Connecting…</p>
+                </div>
+            </div>
+            <div class="stats" id="stats"></div>
+        </header>
+
+        <div class="hud panel toolbar" role="toolbar" aria-label="Map controls">
+            <div class="search">
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
+                    <circle cx="8.5" cy="8.5" r="5.2" stroke="currentColor" stroke-width="1.6" />
+                    <path d="m12.6 12.6 4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                </svg>
+                <input id="search" type="search" placeholder="Find a device…" autocomplete="off" spellcheck="false" aria-label="Find a device" />
+            </div>
+
+            <button id="scanBtn" class="btn primary" type="button" title="Scan the Zigbee network for a fresh topology">
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
+                    <path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+                    <path d="M16.5 3.5V7H13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>Scan</span>
+            </button>
+
+            <label class="check" title="Also request routing tables. Slower, but shows routes in the details panel.">
+                <input id="routesChk" type="checkbox" />
+                <span class="check-box" aria-hidden="true"></span>
+                <span>routes</span>
+            </label>
+
+            <span class="divider" aria-hidden="true"></span>
+
+            <button id="labelsBtn" class="btn icon-toggle" type="button" aria-pressed="false" title="Show all labels (L)">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                    <path d="M3 5.5h9.5L17 10l-4.5 4.5H3z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+                    <circle cx="6.4" cy="10" r="1.1" fill="currentColor" />
+                </svg>
+            </button>
+            <button id="rotateBtn" class="btn icon-toggle active" type="button" aria-pressed="true" title="Auto-rotate (R)">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                    <ellipse cx="10" cy="10" rx="7.2" ry="3.2" transform="rotate(-28 10 10)" stroke="currentColor" stroke-width="1.5" />
+                    <circle cx="10" cy="10" r="1.6" fill="currentColor" />
+                    <circle cx="16.5" cy="6.2" r="1.15" fill="currentColor" />
+                </svg>
+            </button>
+            <button id="resetBtn" class="btn icon-toggle" type="button" title="Reset the view (F)">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                    <path d="M10 3v3M10 14v3M3 10h3M14 10h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                    <circle cx="10" cy="10" r="3.1" stroke="currentColor" stroke-width="1.5" />
+                </svg>
+            </button>
+        </div>
+
+        <div class="hud panel legend" id="legend" aria-label="Legend"></div>
+
+        <aside id="details" class="hud panel details hidden" aria-live="polite"></aside>
+
+        <div class="hint" id="hint">drag to orbit · scroll to zoom · right-drag to pan · click a node</div>
+
+        <div id="tooltip" class="tooltip hidden" role="tooltip"></div>
+        <div id="toast" class="toast hidden" role="status"></div>
+
+        <div id="overlay" class="overlay">
+            <div class="overlay-card">
+                <div class="loader" aria-hidden="true"><i></i><i></i><i></i></div>
+                <h2 id="overlayTitle">Loading…</h2>
+                <p id="overlayText"></p>
+                <div id="overlayExtra" class="overlay-extra"></div>
+            </div>
+        </div>
+
+        <div id="tokenOverlay" class="overlay hidden">
+            <form id="tokenForm" class="overlay-card">
+                <h2>Access token required</h2>
+                <p>This 3D network map is protected by a token.</p>
+                <input id="tokenInput" type="password" placeholder="Token" autocomplete="off" />
+                <button class="btn primary" type="submit">Open map</button>
+            </form>
+        </div>
+
+        <script type="module" src="app.js"></script>
+    </body>
+</html>

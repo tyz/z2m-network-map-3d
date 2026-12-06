@@ -1,0 +1,9 @@
+{
+    "host": "0.0.0.0",
+    "port": 8099,
+    "token": "",
+    "routes": false,
+    "autoScan": true,
+    "scanTimeoutMs": 600000,
+    "cache": true
+}
