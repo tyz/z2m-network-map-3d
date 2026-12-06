@@ -53,6 +53,8 @@ If Zigbee2MQTT uses a data directory outside this repository:
 ZIGBEE2MQTT_DATA=/opt/zigbee2mqtt/data ./install.sh
 ```
 
+(For Home Assistant OS and the official app, see the [Home Assistant OS / official app](#home-assistant-os--official-app) section.)
+
 ### Manually
 
 Copy the contents of this directory into `data/external_extensions/` so that
@@ -83,6 +85,24 @@ The UI can also be saved/removed at runtime through the normal external
 extension API, e.g. publish to
 `zigbee2mqtt/bridge/request/extension/save`. The extension source is small;
 the `network-map-3d-web` folder still has to be copied next to it.
+
+## Home Assistant OS / official app
+
+The extension serves its own web interface on a separate port. This is the current design, and while it works well for Docker or standalone Zigbee2MQTT setups, the official Home Assistant app (`zigbee2mqtt/hassio-zigbee2mqtt`) requires a workaround to expose this extra port.
+
+The app's default data path is `/config/zigbee2mqtt`. To install and configure the extension:
+
+- Add `enable_external_js: true` under `advanced` in `/config/zigbee2mqtt/configuration.yaml` (this key is not exposed in the app's configuration UI).
+- The `network-map-3d-web/` folder must be copied to `/config/zigbee2mqtt/external_extensions/` manually via Samba, the File editor app, or SSH. (The frontend API only writes the `.mjs` file).
+- Alternatively, if this repository is available on the Home Assistant host (e.g., under `/config` or `/share`), you can run `ZIGBEE2MQTT_DATA=/config/zigbee2mqtt ./install.sh`.
+
+By default, the app sets the Zigbee2MQTT frontend port to `8099`. Because the extension also defaults to `8099`, it will fail to start with `EADDRINUSE`. You must change the `port` in `network-map-3d.config.json`.
+
+However, the app only declares port `8099` (for Home Assistant ingress) and `8485` (for socat). Custom ports are not published, and ingress only proxies port `8099` to the main Zigbee2MQTT frontend. The extension has no ingress or base-path support. To view the map, use one of these workarounds:
+
+1. **Repurpose the socat port:** If the app's socat option is disabled (the default), set the extension `port` to `8485`. Host port `8485` is published by default, so the map will be reachable at `http://<home-assistant-host>:8485/`. *(Note: This conflicts if socat is enabled, and exposes the unauthenticated map on the LAN unless a non-empty `token` is set.)*
+2. **SSH tunnel:** If your SSH app can reach the Zigbee2MQTT container, create an SSH tunnel to the extension's custom port. This is an advanced setup but avoids public exposure.
+3. **Standalone / Docker:** Run Zigbee2MQTT outside the official app with the extension port published. This is the normal path.
 
 ## Configuration
 
