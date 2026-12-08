@@ -75,7 +75,7 @@ class EventStream {
 
     settle() {
         this.waiters = this.waiters.filter((waiter) => {
-            const frame = this.frames.find((candidate) => candidate.event === waiter.event);
+            const frame = this.frames.find((candidate) => waiter.match(candidate));
 
             if (!frame) {
                 return true;
@@ -86,18 +86,18 @@ class EventStream {
         });
     }
 
-    waitForEvent(event, timeoutMs = 3000) {
-        const existing = this.frames.find((frame) => frame.event === event);
+    waitForFrame(match, description, timeoutMs = 3000) {
+        const existing = this.frames.find(match);
 
         if (existing) {
             return Promise.resolve(existing);
         }
 
         return new Promise((resolve, reject) => {
-            const waiter = {event};
+            const waiter = {match};
             const timer = setTimeout(() => {
                 this.waiters = this.waiters.filter((candidate) => candidate !== waiter);
-                reject(new Error(`Timed out waiting for SSE event '${event}'`));
+                reject(new Error(`Timed out waiting for ${description}`));
             }, timeoutMs);
 
             waiter.finish = (frame) => {
@@ -106,6 +106,10 @@ class EventStream {
             };
             this.waiters.push(waiter);
         });
+    }
+
+    waitForEvent(event, timeoutMs = 3000) {
+        return this.waitForFrame((frame) => frame.event === event, `SSE event '${event}'`, timeoutMs);
     }
 
     destroy() {
@@ -136,10 +140,12 @@ function getJson(port, path) {
     });
 }
 
-function createExtension() {
+function createExtension({availabilityEnabled = false, lastSeen = Date.now(), entityOptions = {}, cachedState = {state: "ON", brightness: 127}} = {}) {
     const entity = {
         ID: IEEE,
-        zh: {type: "Router"},
+        name: "lamp",
+        options: entityOptions,
+        zh: {type: "Router", lastSeen},
         definition: {},
         isDevice: () => true,
         exposes: () => [
@@ -152,12 +158,20 @@ function createExtension() {
             },
         ],
     };
-    const settings = {get: () => ({mqtt: {base_topic: "zigbee2mqtt"}})};
+    const settings = {
+        get: () => ({
+            mqtt: {base_topic: "zigbee2mqtt"},
+            availability: {enabled: availabilityEnabled, active: {timeout: 10}, passive: {timeout: 1500}},
+        }),
+    };
     const logger = {info() {}, debug() {}, warn() {}, error() {}};
     const eventBus = {
         stateChangeRegistration: undefined,
+        mqttPublishedRegistration: undefined,
         removedListeners: [],
-        onMQTTMessagePublished() {},
+        onMQTTMessagePublished(key, callback) {
+            this.mqttPublishedRegistration = {key, callback};
+        },
         onStateChange(key, callback) {
             this.stateChangeRegistration = {key, callback};
         },
@@ -165,8 +179,10 @@ function createExtension() {
             this.removedListeners.push(key);
         },
     };
-    const zigbee = {resolveEntity: (ieee) => (ieee === IEEE ? entity : undefined)};
-    const state = {get: () => ({state: "ON", brightness: 127})};
+    const zigbee = {
+        resolveEntity: (identifier) => (identifier === IEEE || identifier === entity.name ? entity : undefined),
+    };
+    const state = {get: () => cachedState};
     const mqtt = {publish: async () => {}};
     const extension = new NetworkMap3D(
         zigbee,
@@ -249,6 +265,83 @@ test("serves live state over SSE and cleans up on stop", {timeout: 10000}, async
             await extension.stop();
         }
 
+        stream?.destroy();
+    }
+});
+
+test("seeds a stale device as off when availability is enabled", {timeout: 10000}, async () => {
+    const {extension} = createExtension({
+        availabilityEnabled: true,
+        lastSeen: Date.now() - 60 * 60 * 1000,
+        cachedState: {state: "ON", brightness: 200},
+    });
+    let stream;
+
+    try {
+        extension.start();
+        await once(extension.server, "listening");
+        const port = extension.server.address().port;
+
+        stream = new EventStream(port);
+        await stream.responsePromise;
+
+        const snapshot = await stream.waitForEvent("snapshot");
+
+        assert.deepEqual(JSON.parse(snapshot.data).states[IEEE], {state: "OFF"});
+
+        const stateEndpoint = await getJson(port, "/api/state");
+
+        assert.equal(stateEndpoint.statusCode, 200);
+        assert.deepEqual(stateEndpoint.body.states[IEEE], {state: "OFF"});
+    } finally {
+        await extension.stop();
+        stream?.destroy();
+    }
+});
+
+test("applies live availability messages to the SSE state stream", {timeout: 10000}, async () => {
+    const {extension, eventBus} = createExtension({availabilityEnabled: true});
+    let stream;
+
+    try {
+        extension.start();
+        await once(extension.server, "listening");
+        const port = extension.server.address().port;
+
+        const registration = eventBus.mqttPublishedRegistration;
+
+        assert.ok(registration);
+        assert.equal(registration.key, extension);
+
+        stream = new EventStream(port);
+        await stream.responsePromise;
+        await stream.waitForEvent("snapshot");
+
+        registration.callback({
+            topic: "zigbee2mqtt/lamp/availability",
+            payload: JSON.stringify({state: "offline"}),
+        });
+
+        const offFrame = await stream.waitForFrame(
+            (frame) => frame.event === "states" && JSON.parse(frame.data).states[IEEE]?.state === "OFF",
+            "offline state",
+        );
+
+        assert.deepEqual(JSON.parse(offFrame.data).states[IEEE], {state: "OFF"});
+
+        registration.callback({
+            topic: "zigbee2mqtt/lamp/availability",
+            payload: JSON.stringify({state: "online"}),
+        });
+
+        const onFrame = await stream.waitForFrame(
+            (frame) => frame.event === "states" && JSON.parse(frame.data).states[IEEE]?.state === "ON",
+            "online state",
+        );
+
+        assert.deepEqual(JSON.parse(onFrame.data).states[IEEE], {state: "ON", brightness: 50});
+    } finally {
+        await extension.stop();
         stream?.destroy();
     }
 });

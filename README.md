@@ -34,6 +34,15 @@ are needed at runtime. Three.js (MIT) is vendored in `network-map-3d-web/vendor`
     created with Zigbee2MQTT 2.11.0 and later. See the
     [external extensions documentation](https://www.zigbee2mqtt.io/advanced/more/external_extensions.html).
 
+- Zigbee2MQTT availability feature enabled (optional, but required for offline devices to appear off):
+
+    ```yaml
+    availability:
+        enabled: true
+    ```
+
+    This is a built-in Zigbee2MQTT setting (disabled by default), not an extension configuration. A per-device `availability: false` setting opts that device out.
+
 - A free TCP port for the small web server (default `8099`)
 
 ## Install
@@ -135,6 +144,9 @@ Environment variables override the file:
 `NETWORK_MAP_3D_HOST`, `NETWORK_MAP_3D_PORT`, `NETWORK_MAP_3D_TOKEN`,
 `NETWORK_MAP_3D_ROUTES`, and `NETWORK_MAP_3D_CONFIG` (path to the config file).
 
+Note: This extension has no availability option; it reads Zigbee2MQTT's built-in
+`availability` setting (see [Requirements](#requirements)).
+
 ## Using the map
 
 | Action                     | Control                                              |
@@ -159,9 +171,16 @@ The map reflects the last known Zigbee2MQTT state of supported devices (lights,
 switches, and fans with a top-level state feature). Nodes that are **on** appear
 brighter, with emissive intensity increasing with brightness, while **off** nodes
 are dimmed (multi-endpoint devices are on if any endpoint is on). The details panel
-includes a live **State** row showing `On · N%`, `Off`, or `Unknown`. Devices with
-no known state, or unsupported types like covers and sensors, show `Unknown` and
-keep their default material. State is read-only; the UI provides no control.
+includes a live **State** row showing `On · N%`, `Off`, or `Unknown`.
+
+A device Zigbee2MQTT reports offline is shown **exactly as off** (dark node, details
+`Off`); the map does not distinguish offline from off. When it returns online, its
+last known state is shown again; if it returns with no known state, details shows
+`Unknown`. This relies on the Zigbee2MQTT availability feature (see Requirements).
+
+Devices with no known state, or unsupported types like covers and sensors, show
+`Unknown` and keep their default material. State is read-only; the UI provides
+no control.
 
 ## Refresh / scan
 
@@ -272,7 +291,9 @@ The map server itself speaks plain HTTP: terminate TLS in a reverse proxy if you
 | Page loads, scan returns “timed out”                       | The mesh is very slow/busy, or a router does not answer. Increase `scanTimeoutMs`; ordinary MQTT/network use still works. |
 | Page is empty after a restart                              | No cached scan yet and `autoScan` is disabled. Press **Scan network**.                                                 |
 | Devices are missing                                        | Zigbee end devices only appear in the map after they have reported to the network; Green Power devices are excluded by Zigbee2MQTT. |
-| State shows `Unknown`                                      | Device has not published a state yet, is not a tracked light/switch/fan, or the property is filtered; operate the device or wait for it to report. It is not inferred as off. |
+| An offline device still looks on                           | `availability.enabled` is probably off, or the device has `availability: false`; enable it in Zigbee2MQTT and check the device's availability config. The map cannot infer offline without Zigbee2MQTT availability. |
+| A reachable device looks off                               | Zigbee2MQTT may have marked it offline (sleeping battery device or passive/active timeout); increase the relevant `availability` timeout in Zigbee2MQTT; this is not a map bug. |
+| State shows `Unknown`                                      | Device has not published a state yet, is not a tracked light/switch/fan, or the property is filtered; operate the device or wait for it to report. This is different from offline, which is shown as `Off`. `Unknown` is not inferred as off. |
 | State does not update / stalls                             | Reverse proxy buffering may be delaying the stream; disable buffering (`proxy_buffering off`) for the route, and check `/api/state` directly. |
 | “Access token required”                                    | Config has a `token`; open `http://host:8099/?token=<token>`, or clear it. (Also appears on any HTTP 401 from a proxy.)|
 

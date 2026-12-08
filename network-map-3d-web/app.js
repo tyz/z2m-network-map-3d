@@ -307,6 +307,17 @@ function applyStateUpdate(payload) {
     }
 
     for (const [ieee, value] of Object.entries(payload.states)) {
+        if (value === null) {
+            state.states.delete(ieee);
+            const node = state.nodeById.get(ieee);
+
+            if (node) {
+                refreshNodeVisual(node);
+            }
+
+            continue;
+        }
+
         const normalized = normalizeStatePayload(value);
 
         if (!normalized) {

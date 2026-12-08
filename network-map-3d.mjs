@@ -115,6 +115,10 @@ const STATEFUL_EXPOSES = new Set(["light", "switch", "fan"]);
 const DEFAULT_BRIGHTNESS_MAX = 254;
 const STATE_FLUSH_MS = 300;
 const SSE_HEARTBEAT_MS = 20 * 1000;
+const AVAILABILITY_STATES = new Set(["online", "offline"]);
+// Zigbee2MQTT's built-in availability defaults, used when the setting is absent.
+const DEFAULT_ACTIVE_TIMEOUT_MINUTES = 10;
+const DEFAULT_PASSIVE_TIMEOUT_MINUTES = 1500;
 
 function normalizeStateValue(value) {
     if (typeof value !== "string") {
@@ -282,6 +286,7 @@ export default class NetworkMap3D {
         this.transactionCounter = 0;
         this.cache = this.config.cache ? this.readCache() : undefined;
         this.devicesByIeee = new Map();
+        this.availabilityByIeee = new Map();
         this.sseClients = new Set();
         this.pendingStates = new Map();
         this.stateFlushTimer = undefined;
@@ -366,15 +371,23 @@ export default class NetworkMap3D {
     }
 
     onMQTTMessagePublished = (data) => {
-        // The built-in network map extension publishes the response to this topic.
-        if (!data.topic || data.topic !== `${this.baseTopic}/bridge/response/networkmap`) {
+        if (!data.topic) {
             return;
         }
 
+        if (data.topic === `${this.baseTopic}/bridge/response/networkmap`) {
+            this.onNetworkMapResponse(data.payload);
+            return;
+        }
+
+        this.onAvailabilityMessage(data);
+    };
+
+    onNetworkMapResponse(payload) {
         let message;
 
         try {
-            message = JSON.parse(data.payload);
+            message = JSON.parse(payload);
         } catch {
             return;
         }
@@ -389,7 +402,84 @@ export default class NetworkMap3D {
         clearTimeout(pending.timer);
         this.pendingScans.delete(transaction);
         pending.resolve(message);
-    };
+    }
+
+    /**
+     * Apply a device availability message.
+     *
+     * Zigbee2MQTT publishes availability with `skipReceive: true`, so these
+     * topics never reach the MQTT receive path and only `onMQTTMessagePublished`
+     * sees them. The topic suffix after the base topic is the friendly name; it
+     * may itself contain slashes. The name is resolved against the live entity
+     * list because a rename republishes availability without restarting this
+     * extension.
+     *
+     * @param {{topic: string, payload: string}} data published MQTT message
+     */
+    onAvailabilityMessage(data) {
+        const prefix = `${this.baseTopic}/`;
+        const suffix = "/availability";
+
+        if (!data.topic.startsWith(prefix) || !data.topic.endsWith(suffix)) {
+            return;
+        }
+
+        const name = data.topic.slice(prefix.length, data.topic.length - suffix.length);
+
+        let entity;
+
+        try {
+            entity = this.zigbee.resolveEntity(name);
+        } catch {
+            return;
+        }
+
+        if (!entity?.isDevice?.() || !this.devicesByIeee.has(entity.ID)) {
+            return;
+        }
+
+        let message;
+
+        try {
+            message = JSON.parse(data.payload);
+        } catch {
+            return;
+        }
+
+        if (!AVAILABILITY_STATES.has(message?.state)) {
+            return;
+        }
+
+        this.applyAvailability(entity.ID, message.state === "online");
+    }
+
+    /**
+     * Record an availability change and queue the map state it implies.
+     *
+     * Offline is deliberately indistinguishable from off: an offline device is
+     * published as `{state: "OFF"}`. Coming back online republishes the cached
+     * state, or `null` when there is none so the client falls back to unknown.
+     *
+     * @param {string} ieee IEEE address of the mapped device
+     * @param {boolean} online whether Zigbee2MQTT considers the device online
+     */
+    applyAvailability(ieee, online) {
+        const entry = this.devicesByIeee.get(ieee);
+
+        if (!entry || !this.isAvailabilityEnabled(entry.entity)) {
+            return;
+        }
+
+        const next = online ? "online" : "offline";
+
+        if (this.availabilityByIeee.get(ieee) === next) {
+            return;
+        }
+
+        this.availabilityByIeee.set(ieee, next);
+        this.pendingStates.set(ieee, this.effectiveDeviceState(entry) ?? null);
+        this.scheduleStateFlush();
+    }
 
     readCache() {
         try {
@@ -458,17 +548,142 @@ export default class NetworkMap3D {
         }
 
         this.devicesByIeee = devicesByIeee;
+        this.syncAvailability();
+    }
+
+    /**
+     * Keep the availability cache aligned with the mapped devices.
+     *
+     * Availability is published before external extensions start, so the first
+     * time a device becomes mapped its state is seeded from `lastSeen` using the
+     * same timeout Zigbee2MQTT applies. Live values are preserved, and entries
+     * for devices that are no longer mapped or no longer availability-enabled
+     * are dropped.
+     */
+    syncAvailability() {
+        const known = new Set();
+
+        for (const [ieee, entry] of this.devicesByIeee) {
+            if (!this.isAvailabilityEnabled(entry.entity)) {
+                continue;
+            }
+
+            known.add(ieee);
+
+            if (!this.availabilityByIeee.has(ieee)) {
+                this.availabilityByIeee.set(ieee, this.isSeededOnline(entry.entity) ? "online" : "offline");
+            }
+        }
+
+        for (const ieee of [...this.availabilityByIeee.keys()]) {
+            if (!known.has(ieee)) {
+                this.availabilityByIeee.delete(ieee);
+            }
+        }
+    }
+
+    /**
+     * Whether availability reporting applies to a device.
+     *
+     * A per-device `availability` option overrides the global switch when it is
+     * set; `false` disables, `true` or an object enables. Disabled devices never
+     * report availability.
+     *
+     * @param {object} entity Zigbee2MQTT device
+     * @returns {boolean} true when availability should be tracked
+     */
+    isAvailabilityEnabled(entity) {
+        const options = entity?.options ?? {};
+
+        if (options.disabled) {
+            return false;
+        }
+
+        if (options.availability !== null && options.availability !== undefined) {
+            return Boolean(options.availability);
+        }
+
+        return Boolean(this.settings.get().availability?.enabled);
+    }
+
+    /**
+     * Decide the seed availability of a device from its last seen timestamp.
+     *
+     * @param {object} entity Zigbee2MQTT device
+     * @returns {boolean} true when the device is within its availability timeout
+     */
+    isSeededOnline(entity) {
+        const lastSeen = entity.zh?.lastSeen ?? 0;
+
+        return Date.now() - lastSeen < this.availabilityTimeoutMs(entity);
+    }
+
+    /**
+     * Resolve the availability timeout for a device in milliseconds.
+     *
+     * @param {object} entity Zigbee2MQTT device
+     * @returns {number} timeout in milliseconds
+     */
+    availabilityTimeoutMs(entity) {
+        const options = entity?.options ?? {};
+
+        if (typeof options.availability === "object" && options.availability?.timeout != null) {
+            return options.availability.timeout * 60_000;
+        }
+
+        const availability = this.settings.get().availability ?? {};
+        const timeout = this.isActiveDevice(entity)
+            ? (availability.active?.timeout ?? DEFAULT_ACTIVE_TIMEOUT_MINUTES)
+            : (availability.passive?.timeout ?? DEFAULT_PASSIVE_TIMEOUT_MINUTES);
+
+        return timeout * 60_000;
+    }
+
+    /**
+     * Mirror Zigbee2MQTT's active/passive classification for availability timeouts.
+     *
+     * Powered routers and devices with a mains power source are polled actively;
+     * battery and unknown-powered devices are passive.
+     *
+     * @param {object} entity Zigbee2MQTT device
+     * @returns {boolean} true for an actively polled device
+     */
+    isActiveDevice(entity) {
+        const zh = entity?.zh ?? {};
+
+        return (
+            (zh.type === "Router" && zh.powerSource !== "Battery") ||
+            (zh.powerSource !== undefined && zh.powerSource !== "Unknown" && zh.powerSource !== "Battery")
+        );
     }
 
     readDeviceState(entry, source) {
         return extractState(source ?? this.state.get(entry.entity), entry.capabilities);
     }
 
+    /**
+     * Return the state the map should show, honouring availability.
+     *
+     * A device Zigbee2MQTT reports as offline is shown exactly like a device
+     * that is off, so it never keeps a stale on state.
+     *
+     * @param {{entity: object, capabilities: Array<object>}} entry mapped device
+     * @param {object} [source] state object to read instead of the cached one
+     * @returns {{state: "ON" | "OFF", brightness?: number} | undefined} map state
+     */
+    effectiveDeviceState(entry, source) {
+        if (this.availabilityByIeee.get(entry.entity.ID) === "offline") {
+            return {state: "OFF"};
+        }
+
+        return this.readDeviceState(entry, source);
+    }
+
     buildStateSnapshot() {
         const states = {};
 
         for (const ieee of [...this.devicesByIeee.keys()].sort()) {
-            const state = this.readDeviceState(this.devicesByIeee.get(ieee));
+            const state = this.effectiveDeviceState(this.devicesByIeee.get(ieee));
 
             if (state) {
                 states[ieee] = state;
@@ -497,7 +712,7 @@ export default class NetworkMap3D {
             return;
         }
 
-        const state = this.readDeviceState(entry, data.to);
+        const state = this.effectiveDeviceState(entry, data.to);
 
         if (!state) {
             return;
