@@ -55,6 +55,7 @@ const state = {
     dragging: false,
     userInteracted: false,
     scanning: false,
+    states: new Map(),
     typeVisible: {Coordinator: true, Router: true, EndDevice: true, Unknown: true},
     linkLines: undefined,
     pinch: undefined,
@@ -75,6 +76,7 @@ let glowTexture;
 let sphereGeometry;
 let nodeMaterials;
 let selectionRing;
+const stateMaterials = new Map();
 
 /* -------------------------------------------------------------------------- */
 /* Small utilities                                                            */
@@ -231,6 +233,97 @@ async function api(endpoint, options = {}) {
     return data;
 }
 
+let stateStream;
+
+function parseStreamPayload(raw) {
+    try {
+        return JSON.parse(raw);
+    } catch {
+        return undefined;
+    }
+}
+
+function normalizeStatePayload(value) {
+    if (!value || (value.state !== "ON" && value.state !== "OFF")) {
+        return undefined;
+    }
+
+    const entry = {state: value.state};
+
+    if (value.state === "ON" && typeof value.brightness === "number" && Number.isFinite(value.brightness)) {
+        entry.brightness = clamp(value.brightness, 0, 100);
+    }
+
+    return entry;
+}
+
+function connectStateStream() {
+    const url = new URL("api/events", document.baseURI);
+
+    if (token) {
+        url.searchParams.set("token", token);
+    }
+
+    // EventSource cannot send headers, so the token travels in the query string.
+    // It reconnects on its own; transient failures are not worth a toast.
+    stateStream = new EventSource(url);
+
+    stateStream.addEventListener("snapshot", (event) => {
+        const payload = parseStreamPayload(event.data);
+
+        if (payload) {
+            applyStateSnapshot(payload);
+        }
+    });
+
+    stateStream.addEventListener("states", (event) => {
+        const payload = parseStreamPayload(event.data);
+
+        if (payload) {
+            applyStateUpdate(payload);
+        }
+    });
+}
+
+function applyStateSnapshot(payload) {
+    const states = new Map();
+
+    for (const [ieee, value] of Object.entries(payload?.states ?? {})) {
+        const normalized = normalizeStatePayload(value);
+
+        if (normalized) {
+            states.set(ieee, normalized);
+        }
+    }
+
+    state.states = states;
+    refreshAllNodeVisuals();
+    updateSelectedState();
+}
+
+function applyStateUpdate(payload) {
+    if (!payload?.states || typeof payload.states !== "object") {
+        return;
+    }
+
+    for (const [ieee, value] of Object.entries(payload.states)) {
+        const normalized = normalizeStatePayload(value);
+
+        if (!normalized) {
+            continue;
+        }
+
+        state.states.set(ieee, normalized);
+        const node = state.nodeById.get(ieee);
+
+        if (node) {
+            refreshNodeVisual(node);
+        }
+    }
+
+    updateSelectedState();
+}
+
 /* -------------------------------------------------------------------------- */
 /* Scene                                                                      */
 /* -------------------------------------------------------------------------- */
@@ -308,6 +401,43 @@ function createNodeMaterial(hex) {
         metalness: 0.25,
         fog: true,
     });
+}
+
+function stateBrightnessBand(visual) {
+    if (typeof visual?.brightness !== "number") {
+        return 7;
+    }
+
+    return Math.min(7, Math.floor((clamp(visual.brightness, 0, 100) / 100) * 8));
+}
+
+function nodeStateMaterial(node) {
+    const visual = state.states.get(node.id);
+
+    if (!visual) {
+        return nodeMaterials[node.type];
+    }
+
+    const base = nodeMaterials[node.type];
+    const off = visual.state === "OFF";
+    const band = off ? undefined : stateBrightnessBand(visual);
+    const key = off ? `${node.type}|off` : `${node.type}|on|${band}`;
+    let material = stateMaterials.get(key);
+
+    if (!material) {
+        material = base.clone();
+
+        if (off) {
+            material.color.multiplyScalar(0.55);
+            material.emissiveIntensity = base.emissiveIntensity * 0.22;
+        } else {
+            material.emissiveIntensity = base.emissiveIntensity * (0.55 + (band / 7) * 0.95);
+        }
+
+        stateMaterials.set(key, material);
+    }
+
+    return material;
 }
 
 function createGlowTexture() {
@@ -869,6 +999,20 @@ function isLinkVisible(link) {
     return aVisible && bVisible;
 }
 
+function stateSpriteOpacity(node) {
+    const visual = state.states.get(node.id);
+
+    if (!visual) {
+        return 0.5;
+    }
+
+    if (visual.state === "OFF") {
+        return 0.18;
+    }
+
+    return 0.35 + (stateBrightnessBand(visual) / 7) * 0.5;
+}
+
 function refreshNodeVisual(node) {
     if (!node.mesh) {
         return;
@@ -879,10 +1023,15 @@ function refreshNodeVisual(node) {
     const matched = state.matches.has(node.id);
     const dimmed = Boolean(state.query) && !matched && !hovered && !selected;
     const emphasis = hovered || selected ? 1.3 : matched ? 1.16 : 1;
+    const material = nodeStateMaterial(node);
+
+    if (node.mesh.material !== material) {
+        node.mesh.material = material;
+    }
 
     node.mesh.scale.setScalar(node.radius * emphasis);
     node.sprite.scale.setScalar(node.radius * 9 * (hovered || selected ? 1.55 : matched ? 1.3 : 1));
-    node.sprite.material.opacity = dimmed ? 0.12 : hovered || selected ? 0.95 : matched ? 0.8 : 0.5;
+    node.sprite.material.opacity = dimmed ? 0.12 : hovered || selected ? 0.95 : matched ? 0.8 : stateSpriteOpacity(node);
 }
 
 function refreshAllNodeVisuals() {
@@ -1331,6 +1480,31 @@ function hideDetails() {
     updateLinkStyles();
 }
 
+function stateHtml(value) {
+    if (!value) {
+        return '<span class="state-pill unknown">Unknown</span>';
+    }
+
+    if (value.state === "OFF") {
+        return '<span class="state-pill off">Off</span>';
+    }
+
+    const brightness = typeof value.brightness === "number" ? ` · ${Math.round(value.brightness)}%` : "";
+
+    return `<span class="state-pill on">On${brightness}</span>`;
+}
+
+function updateSelectedState() {
+    const element = $("details-state-value");
+    const node = state.selected;
+
+    if (!element || !node) {
+        return;
+    }
+
+    element.innerHTML = stateHtml(state.states.get(node.id));
+}
+
 function showDetails(node) {
     const panel = $("details");
     const neighbours = state.links
@@ -1347,6 +1521,10 @@ function showDetails(node) {
         ["Network address", `<span class="mono">${hexNwk(node.nwk)}</span>`],
         ["IEEE address", `<span class="mono">${escapeHtml(node.id)}</span>`],
     ];
+
+    if (node.type !== "Coordinator") {
+        rows.push(["State", `<span id="details-state-value">${stateHtml(state.states.get(node.id))}</span>`]);
+    }
 
     if (node.manufacturer) {
         rows.push(["Manufacturer", escapeHtml(node.manufacturer)]);
@@ -1893,6 +2071,7 @@ async function boot() {
     requestAnimationFrame(animate);
 
     const config = await api("config");
+    connectStateStream();
     $("routesChk").checked = Boolean(config.routesDefault);
 
     if (config.hasTopology) {

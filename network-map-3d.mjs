@@ -111,6 +111,156 @@ function readConfig(logger) {
     return config;
 }
 
+const STATEFUL_EXPOSES = new Set(["light", "switch", "fan"]);
+const DEFAULT_BRIGHTNESS_MAX = 254;
+const STATE_FLUSH_MS = 300;
+const SSE_HEARTBEAT_MS = 20 * 1000;
+
+function normalizeStateValue(value) {
+    if (typeof value !== "string") {
+        return undefined;
+    }
+
+    const normalized = value.toUpperCase();
+
+    return normalized === "ON" || normalized === "OFF" ? normalized : undefined;
+}
+
+function brightnessPercent(value, max) {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+        return undefined;
+    }
+
+    const range = typeof max === "number" && Number.isFinite(max) && max > 0 ? max : DEFAULT_BRIGHTNESS_MAX;
+    const ratio = Math.min(1, Math.max(0, value / range));
+
+    return Math.round(ratio * 100);
+}
+
+/**
+ * Turn cached device state into the map's normalised on/off + brightness form.
+ *
+ * Brightness is reported as a percentage of the expose's `value_max` so the
+ * browser does not need to know per-device ranges.
+ *
+ * @param {object | undefined} raw cached state object from Zigbee2MQTT
+ * @param {Array<{stateProperty: string, brightnessProperty?: string, brightnessMax?: number}>} capabilities
+ * @returns {{state: "ON" | "OFF", brightness?: number} | undefined} undefined when no state property is present
+ */
+export function extractState(raw, capabilities) {
+    if (!raw || !Array.isArray(capabilities)) {
+        return undefined;
+    }
+
+    let known = false;
+    let on = false;
+    let brightness;
+
+    for (const capability of capabilities) {
+        const state = normalizeStateValue(raw[capability.stateProperty]);
+
+        if (!state) {
+            continue;
+        }
+
+        known = true;
+
+        if (state === "OFF") {
+            continue;
+        }
+
+        on = true;
+        const percent = brightnessPercent(raw[capability.brightnessProperty], capability.brightnessMax);
+
+        if (percent !== undefined) {
+            brightness = brightness === undefined ? percent : Math.max(brightness, percent);
+        }
+    }
+
+    if (!known) {
+        return undefined;
+    }
+
+    if (!on) {
+        return {state: "OFF"};
+    }
+
+    return brightness === undefined ? {state: "ON"} : {state: "ON", brightness};
+}
+
+/**
+ * Derive the controllable state features of a device.
+ *
+ * Only top-level `light`, `switch` and `fan` exposes with a `state` feature are
+ * considered. Covers, locks, climate, binary sensors, groups and the
+ * coordinator are deliberately excluded.
+ *
+ * @param {object | undefined} entity Zigbee2MQTT device
+ * @returns {Array<{stateProperty: string, brightnessProperty?: string, brightnessMax?: number}> | undefined}
+ */
+export function capabilitiesFor(entity) {
+    try {
+        if (!entity?.isDevice?.() || entity.zh?.type === "Coordinator" || !entity.definition) {
+            return undefined;
+        }
+
+        const exposes = entity.exposes();
+
+        if (!Array.isArray(exposes)) {
+            return undefined;
+        }
+
+        const capabilities = [];
+
+        for (const expose of exposes) {
+            if (!expose || !STATEFUL_EXPOSES.has(expose.type) || !Array.isArray(expose.features)) {
+                continue;
+            }
+
+            const stateFeature = expose.features.find(
+                (feature) => feature?.name === "state" && typeof feature.property === "string",
+            );
+
+            if (!stateFeature) {
+                continue;
+            }
+
+            const capability = {stateProperty: stateFeature.property};
+            const brightnessFeature = expose.features.find(
+                (feature) => feature?.name === "brightness" && typeof feature.property === "string",
+            );
+
+            if (brightnessFeature) {
+                capability.brightnessProperty = brightnessFeature.property;
+
+                if (typeof brightnessFeature.value_max === "number") {
+                    capability.brightnessMax = brightnessFeature.value_max;
+                }
+            }
+
+            capabilities.push(capability);
+        }
+
+        return capabilities.length > 0 ? capabilities : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function statePropertiesFor(capabilities) {
+    const properties = [];
+
+    for (const capability of capabilities) {
+        properties.push(capability.stateProperty);
+
+        if (capability.brightnessProperty) {
+            properties.push(capability.brightnessProperty);
+        }
+    }
+
+    return properties;
+}
+
 export default class NetworkMap3D {
     constructor(zigbee, mqtt, state, publishEntityState, eventBus, enableDisableExtension, restartCallback, addExtension, settings, logger) {
         this.zigbee = zigbee;
@@ -131,6 +281,11 @@ export default class NetworkMap3D {
         this.scanPromise = undefined;
         this.transactionCounter = 0;
         this.cache = this.config.cache ? this.readCache() : undefined;
+        this.devicesByIeee = new Map();
+        this.sseClients = new Set();
+        this.pendingStates = new Map();
+        this.stateFlushTimer = undefined;
+        this.sseHeartbeat = undefined;
 
         logger.info(`Loaded NetworkMap3D v${VERSION}`);
     }
@@ -141,6 +296,10 @@ export default class NetworkMap3D {
         }
 
         this.eventBus.onMQTTMessagePublished(this, this.onMQTTMessagePublished);
+        this.eventBus.onStateChange(this, this.onStateChange);
+        this.rebuildDeviceMap();
+
+        this.sseHeartbeat = setInterval(() => this.sendSseHeartbeat(), SSE_HEARTBEAT_MS);
 
         this.server = createServer((request, response) => {
             this.handleRequest(request, response).catch((error) => {
@@ -170,6 +329,26 @@ export default class NetworkMap3D {
 
     async stop() {
         this.eventBus.removeListeners(this);
+
+        clearTimeout(this.stateFlushTimer);
+        this.stateFlushTimer = undefined;
+        clearInterval(this.sseHeartbeat);
+        this.sseHeartbeat = undefined;
+
+        for (const client of [...this.sseClients]) {
+            if (client.writableEnded || client.destroyed) {
+                continue;
+            }
+
+            try {
+                client.end();
+            } catch {
+                // The connection may already be gone; there is nothing left to close.
+            }
+        }
+
+        this.sseClients.clear();
+        this.pendingStates.clear();
 
         for (const [transaction, pending] of this.pendingScans) {
             clearTimeout(pending.timer);
@@ -243,6 +422,173 @@ export default class NetworkMap3D {
     }
 
     /**
+     * Resolve each topology node to its Zigbee2MQTT device and cache its capabilities.
+     *
+     * Definitions can resolve after startup, so this is called again after a scan
+     * and lazily by the state API endpoints.
+     */
+    rebuildDeviceMap() {
+        const devicesByIeee = new Map();
+
+        for (const node of this.cache?.topology?.nodes ?? []) {
+            if (!node?.ieeeAddr || node.type === "Coordinator") {
+                continue;
+            }
+
+            let entity;
+
+            try {
+                entity = this.zigbee.resolveEntity(node.ieeeAddr);
+            } catch (error) {
+                this.logger.debug(`Network map 3D: could not resolve '${node.ieeeAddr}': ${error.message}`);
+                continue;
+            }
+
+            if (!entity?.isDevice?.()) {
+                continue;
+            }
+
+            const capabilities = capabilitiesFor(entity);
+
+            if (!capabilities) {
+                continue;
+            }
+
+            devicesByIeee.set(entity.ID, {entity, capabilities});
+        }
+
+        this.devicesByIeee = devicesByIeee;
+    }
+
+    readDeviceState(entry, source) {
+        return extractState(source ?? this.state.get(entry.entity), entry.capabilities);
+    }
+
+    buildStateSnapshot() {
+        const states = {};
+
+        for (const ieee of [...this.devicesByIeee.keys()].sort()) {
+            const state = this.readDeviceState(this.devicesByIeee.get(ieee));
+
+            if (state) {
+                states[ieee] = state;
+            }
+        }
+
+        return {at: new Date().toISOString(), states};
+    }
+
+    onStateChange = (data) => {
+        const entity = data?.entity;
+
+        if (!entity?.isDevice?.()) {
+            return;
+        }
+
+        const entry = this.devicesByIeee.get(entity.ID);
+
+        if (!entry) {
+            return;
+        }
+
+        const update = data.update ?? {};
+
+        if (!statePropertiesFor(entry.capabilities).some((property) => Object.hasOwn(update, property))) {
+            return;
+        }
+
+        const state = this.readDeviceState(entry, data.to);
+
+        if (!state) {
+            return;
+        }
+
+        this.pendingStates.set(entity.ID, state);
+        this.scheduleStateFlush();
+    };
+
+    scheduleStateFlush() {
+        if (this.stateFlushTimer !== undefined) {
+            return;
+        }
+
+        this.stateFlushTimer = setTimeout(() => {
+            this.stateFlushTimer = undefined;
+            this.flushPendingStates();
+        }, STATE_FLUSH_MS);
+    }
+
+    flushPendingStates() {
+        if (this.pendingStates.size === 0) {
+            return;
+        }
+
+        const states = {};
+
+        for (const ieee of [...this.pendingStates.keys()].sort()) {
+            states[ieee] = this.pendingStates.get(ieee);
+        }
+
+        this.pendingStates.clear();
+        this.broadcastSse("states", {at: new Date().toISOString(), states});
+    }
+
+    writeSse(client, payload) {
+        if (client.writableEnded || client.destroyed) {
+            return false;
+        }
+
+        try {
+            client.write(payload);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    broadcastSse(event, data) {
+        if (this.sseClients.size === 0) {
+            return;
+        }
+
+        const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+
+        for (const client of [...this.sseClients]) {
+            if (!this.writeSse(client, payload)) {
+                this.sseClients.delete(client);
+            }
+        }
+    }
+
+    sendSseHeartbeat() {
+        for (const client of [...this.sseClients]) {
+            if (!this.writeSse(client, ": ping\n\n")) {
+                this.sseClients.delete(client);
+            }
+        }
+    }
+
+    handleSse(response) {
+        this.rebuildDeviceMap();
+
+        if (response.writableEnded || response.destroyed) {
+            return;
+        }
+
+        response.writeHead(200, {
+            ...SECURITY_HEADERS,
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        });
+        response.write("retry: 3000\n\n");
+        response.write(`event: snapshot\ndata: ${JSON.stringify(this.buildStateSnapshot())}\n\n`);
+        this.sseClients.add(response);
+        response.on("close", () => this.sseClients.delete(response));
+    }
+
+    /**
      * Ask the built-in network map extension for a fresh scan and wait for its response.
      */
     async requestScan(routes) {
@@ -301,6 +647,8 @@ export default class NetworkMap3D {
 
             this.cache = result;
             this.writeCache(result);
+            this.rebuildDeviceMap();
+            this.broadcastSse("snapshot", this.buildStateSnapshot());
             this.logger.info(`Network map 3D: scan finished (${result.topology.nodes.length} nodes, ${result.topology.links.length} links)`);
 
             return result;
@@ -367,6 +715,27 @@ export default class NetworkMap3D {
     async handleApi(request, response, url) {
         if (url.pathname === "/api/health") {
             sendJson(response, 200, {status: "ok", version: VERSION});
+            return;
+        }
+
+        if (url.pathname === "/api/events") {
+            if (request.method !== "GET") {
+                sendJson(response, 405, {status: "error", error: "Method not allowed"});
+                return;
+            }
+
+            this.handleSse(response);
+            return;
+        }
+
+        if (url.pathname === "/api/state") {
+            if (request.method !== "GET") {
+                sendJson(response, 405, {status: "error", error: "Method not allowed"});
+                return;
+            }
+
+            this.rebuildDeviceMap();
+            sendJson(response, 200, {status: "ok", ...this.buildStateSnapshot()});
             return;
         }
 
