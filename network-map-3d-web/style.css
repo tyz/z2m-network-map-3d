@@ -610,6 +610,34 @@ body::before {
     color: var(--muted);
 }
 
+.state-pill {
+    display: inline-block;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    font-size: 10.5px;
+    line-height: 1.5;
+    font-variant-numeric: tabular-nums;
+}
+
+.state-pill.on {
+    color: var(--teal);
+    background: rgba(82, 247, 210, 0.1);
+    border-color: rgba(82, 247, 210, 0.32);
+}
+
+.state-pill.off {
+    color: var(--muted);
+    background: rgba(125, 144, 179, 0.1);
+    border-color: rgba(125, 144, 179, 0.28);
+}
+
+.state-pill.unknown {
+    color: var(--faint);
+    background: rgba(74, 90, 120, 0.08);
+    border-color: rgba(74, 90, 120, 0.24);
+}
+
 .details-section {
     margin-top: 14px;
     padding-top: 12px;

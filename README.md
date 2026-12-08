@@ -34,6 +34,15 @@ are needed at runtime. Three.js (MIT) is vendored in `network-map-3d-web/vendor`
     created with Zigbee2MQTT 2.11.0 and later. See the
     [external extensions documentation](https://www.zigbee2mqtt.io/advanced/more/external_extensions.html).
 
+- Zigbee2MQTT availability feature enabled (optional, but required for offline devices to appear off):
+
+    ```yaml
+    availability:
+        enabled: true
+    ```
+
+    This is a built-in Zigbee2MQTT setting (disabled by default), not an extension configuration. A per-device `availability: false` setting opts that device out.
+
 - A free TCP port for the small web server (default `8099`)
 
 ## Install
@@ -135,6 +144,9 @@ Environment variables override the file:
 `NETWORK_MAP_3D_HOST`, `NETWORK_MAP_3D_PORT`, `NETWORK_MAP_3D_TOKEN`,
 `NETWORK_MAP_3D_ROUTES`, and `NETWORK_MAP_3D_CONFIG` (path to the config file).
 
+Note: This extension has no availability option; it reads Zigbee2MQTT's built-in
+`availability` setting (see [Requirements](#requirements)).
+
 ## Using the map
 
 | Action                     | Control                                              |
@@ -155,9 +167,25 @@ After a search, matching devices keep their labels and glow while the rest dim.
 The details panel lists all neighbours with their LQI and (when route scanning
 was enabled) the number of routes through each neighbour.
 
+The map reflects the last known Zigbee2MQTT state of supported devices (lights,
+switches, and fans with a top-level state feature). Nodes that are **on** appear
+brighter, with emissive intensity increasing with brightness, while **off** nodes
+are dimmed (multi-endpoint devices are on if any endpoint is on). The details panel
+includes a live **State** row showing `On · N%`, `Off`, or `Unknown`.
+
+A device Zigbee2MQTT reports offline is shown **exactly as off** (dark node, details
+`Off`); the map does not distinguish offline from off. When it returns online, its
+last known state is shown again; if it returns with no known state, details shows
+`Unknown`. This relies on the Zigbee2MQTT availability feature (see Requirements).
+
+Devices with no known state, or unsupported types like covers and sensors, show
+`Unknown` and keep their default material. State is read-only; the UI provides
+no control.
+
 ## Refresh / scan
 
-The map is a snapshot. Press **Scan** to run a new scan. The extension does no
+The map topology is a snapshot (device state updates live between scans). Press
+**Scan** to run a new scan. The extension does no
 Zigbee I/O itself; it asks the built-in network map extension for a raw topology
 (`bridge/request/networkmap` with `{"type": "raw", "routes": false}`) over MQTT
 and waits for `bridge/response/networkmap`.
@@ -191,6 +219,8 @@ extension is a same-origin API proxy:
 
 - `GET /api/config` – version, cache/scan state
 - `GET /api/topology` – last cached topology, or `{"status":"empty"}`
+- `GET /api/events` – SSE stream: initial state snapshot, then live state updates
+- `GET /api/state` – current state snapshot
 - `POST /api/scan` – request a fresh scan (`{"routes": true|false}`), then
   return the topology
 - `GET /api/health` – health check
@@ -206,16 +236,22 @@ trigger network scans. That is usually acceptable on a trusted LAN. To be safe:
 - set `"host": "127.0.0.1"` and use a reverse proxy, or
 - set a `token` in the config and open the page with `?token=...`.
 
-The UI is read-only: it cannot control devices or change Zigbee2MQTT settings.
-It sends no data anywhere except to its own server.
+The UI and live state stream are read-only: they cannot control devices or change
+Zigbee2MQTT settings. The UI sends no data anywhere except to its own server.
 
-Example nginx location (set a `token` in the config to require a secret):
+*(Note: `EventSource` cannot send HTTP headers, so when a token is configured, the
+page passes it as `?token=...` to the `api/events` endpoint.)*
+
+Example nginx location (set a `token` in the config to require a secret). Buffering
+proxies can delay or drop Server-Sent Events; `proxy_buffering off;` ensures live
+state updates arrive immediately (the server also sends `X-Accel-Buffering: no`):
 
 ```nginx
 location /zigbee-3d/ {
     proxy_pass http://127.0.0.1:8099/;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
+    proxy_buffering off;
 }
 ```
 
@@ -255,6 +291,10 @@ The map server itself speaks plain HTTP: terminate TLS in a reverse proxy if you
 | Page loads, scan returns “timed out”                       | The mesh is very slow/busy, or a router does not answer. Increase `scanTimeoutMs`; ordinary MQTT/network use still works. |
 | Page is empty after a restart                              | No cached scan yet and `autoScan` is disabled. Press **Scan network**.                                                 |
 | Devices are missing                                        | Zigbee end devices only appear in the map after they have reported to the network; Green Power devices are excluded by Zigbee2MQTT. |
+| An offline device still looks on                           | `availability.enabled` is probably off, or the device has `availability: false`; enable it in Zigbee2MQTT and check the device's availability config. The map cannot infer offline without Zigbee2MQTT availability. |
+| A reachable device looks off                               | Zigbee2MQTT may have marked it offline (sleeping battery device or passive/active timeout); increase the relevant `availability` timeout in Zigbee2MQTT; this is not a map bug. |
+| State shows `Unknown`                                      | Device has not published a state yet, is not a tracked light/switch/fan, or the property is filtered; operate the device or wait for it to report. This is different from offline, which is shown as `Off`. `Unknown` is not inferred as off. |
+| State does not update / stalls                             | Reverse proxy buffering may be delaying the stream; disable buffering (`proxy_buffering off`) for the route, and check `/api/state` directly. |
 | “Access token required”                                    | Config has a `token`; open `http://host:8099/?token=<token>`, or clear it. (Also appears on any HTTP 401 from a proxy.)|
 
 ## Uninstall
